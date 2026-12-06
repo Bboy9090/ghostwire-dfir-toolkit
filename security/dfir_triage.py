@@ -96,14 +96,18 @@ def acquire_file_evidence(
     if not os.path.isfile(real_path):
         raise FileNotFoundError(f"Evidence target does not exist or is not a file: {real_path}")
 
-    st = os.stat(real_path)
     h = hashlib.sha256()
     header = b""
+    hashed_bytes = 0
     with open(real_path, "rb") as f:
+        # fstat the open descriptor so metadata and hashed bytes describe the same file
+        # object (no stat/open race if the path is swapped in between).
+        st = os.fstat(f.fileno())
         chunk = f.read(65536)
         header = chunk[:16]
         while chunk:
             h.update(chunk)
+            hashed_bytes += len(chunk)
             chunk = f.read(65536)
 
     now = _utc_now()
@@ -113,7 +117,7 @@ def acquire_file_evidence(
         evidence_id=ev_id,
         source_path=real_path,
         sha256=h.hexdigest(),
-        size_bytes=st.st_size,
+        size_bytes=hashed_bytes,
         file_mode=oct(stat.S_IMODE(st.st_mode)),
         mtime_iso=mtime_iso,
         magic_type=identify_magic_type(header),
@@ -127,22 +131,26 @@ def acquire_file_evidence(
 
 def verify_evidence_integrity(item: EvidenceItem) -> bool:
     """Re-hash the original file read-only and append a custody verification record."""
-    if not os.path.isfile(item.source_path):
-        return False
-    h = hashlib.sha256()
-    with open(item.source_path, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    matched = h.hexdigest() == item.sha256
+    matched = False
+    detail = ""
+    try:
+        h = hashlib.sha256()
+        with open(item.source_path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        matched = h.hexdigest() == item.sha256
+    except OSError as exc:
+        # Missing/unreadable evidence is itself a custody event: record it, never skip it.
+        detail = f" ({type(exc).__name__}: evidence unreadable)"
     item.custody_chain.append(
         CustodyEntry(
             timestamp=_utc_now(),
             actor="ghostwire_dfir",
             action="verified",
-            notes=f"Integrity check {'PASSED' if matched else 'FAILED'}",
+            notes=f"Integrity check {'PASSED' if matched else 'FAILED'}{detail}",
         )
     )
     return matched
@@ -189,8 +197,13 @@ def export_case_bundle(case: IncidentCase, out_path: str) -> str:
 
 def verify_case_bundle(bundle_path: str) -> bool:
     """Verify that an exported DFIR case bundle has not been tampered with."""
-    with open(bundle_path, "r", encoding="utf-8") as f:
-        bundle = json.load(f)
+    try:
+        with open(bundle_path, "r", encoding="utf-8") as f:
+            bundle = json.load(f)
+    except (OSError, ValueError):
+        return False  # unreadable/corrupt bundle is never "verified"
+    if not isinstance(bundle, dict):
+        return False
     expected = bundle.get("manifest_sha256")
     case_body = bundle.get("case")
     if not expected or not isinstance(case_body, dict):

@@ -67,5 +67,65 @@ class TestDFIRTriage(unittest.TestCase):
             self.assertIn("Confirmed harmless test script.", report)
 
 
+def _sha(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+class TestCustodyGaps(unittest.TestCase):
+    """Synthetic fixtures only (deterministic bytes written to a temp dir)."""
+
+    FIXTURE = b"SYNTHETIC-EVIDENCE-0001\n" * 100
+
+    def _make(self, tmp):
+        p = os.path.join(tmp, "evidence.bin")
+        with open(p, "wb") as f:
+            f.write(self.FIXTURE)
+        return p
+
+    def test_acquisition_is_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._make(tmp)
+            before = (_sha(p), os.stat(p).st_mtime_ns, os.stat(p).st_size)
+            ev = acquire_file_evidence(p)
+            verify_evidence_integrity(ev)
+            after = (_sha(p), os.stat(p).st_mtime_ns, os.stat(p).st_size)
+            self.assertEqual(before, after)
+            self.assertEqual(ev.sha256, before[0])
+            self.assertEqual(ev.size_bytes, len(self.FIXTURE))
+
+    def test_modified_evidence_fails_and_is_logged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._make(tmp)
+            ev = acquire_file_evidence(p)
+            with open(p, "ab") as f:
+                f.write(b"x")
+            self.assertFalse(verify_evidence_integrity(ev))
+            self.assertIn("FAILED", ev.custody_chain[-1].notes)
+
+    def test_missing_evidence_fails_and_is_logged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._make(tmp)
+            ev = acquire_file_evidence(p)
+            os.remove(p)
+            self.assertFalse(verify_evidence_integrity(ev))
+            self.assertEqual(len(ev.custody_chain), 2)
+            self.assertIn("FAILED", ev.custody_chain[-1].notes)
+
+    def test_acquire_missing_file_raises(self):
+        with self.assertRaises(FileNotFoundError):
+            acquire_file_evidence("/nonexistent/ghostwire-fixture")
+
+    def test_corrupt_bundles_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, content in (("trunc.json", '{"manifest_sha256": "ab'), ("list.json", "[]"), ("empty.json", "")):
+                bp = os.path.join(tmp, name)
+                with open(bp, "w") as f:
+                    f.write(content)
+                self.assertFalse(verify_case_bundle(bp), name)
+            self.assertFalse(verify_case_bundle(os.path.join(tmp, "absent.json")))
+
+
 if __name__ == "__main__":
     unittest.main()
