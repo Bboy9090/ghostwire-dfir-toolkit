@@ -11,6 +11,7 @@ Provides:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import stat
@@ -92,7 +93,11 @@ def acquire_file_evidence(
     notes: str = "Read-only forensic acquisition",
 ) -> EvidenceItem:
     """Acquire metadata & SHA-256 digest of a file strictly read-only."""
+    if os.path.islink(file_path):
+        raise ValueError(f"Refusing to follow symlink during forensic acquisition: {file_path}")
     real_path = os.path.abspath(file_path)
+    if os.path.islink(real_path):
+        raise ValueError(f"Refusing to follow symlink during forensic acquisition: {real_path}")
     if not os.path.isfile(real_path):
         raise FileNotFoundError(f"Evidence target does not exist or is not a file: {real_path}")
 
@@ -178,24 +183,26 @@ def add_analyst_note(
     return note
 
 
-def export_case_bundle(case: IncidentCase, out_path: str) -> str:
-    """Export a tamper-evident JSON case bundle with a manifest SHA-256 digest."""
+def export_case_bundle(case: IncidentCase, out_path: str, hmac_key: Optional[bytes] = None) -> str:
+    """Export a tamper-evident JSON case bundle with SHA-256 and optional keyed HMAC-SHA256."""
     body = asdict(case)
     canonical = json.dumps(body, sort_keys=True).encode("utf-8")
     manifest_sha256 = hashlib.sha256(canonical).hexdigest()
-    bundle = {
-        "bundle_version": "1.0.0",
+    bundle: Dict[str, Any] = {
+        "bundle_version": "1.1.0" if hmac_key is not None else "1.0.0",
         "exported_at": _utc_now(),
         "manifest_sha256": manifest_sha256,
         "case": body,
     }
+    if hmac_key is not None:
+        bundle["manifest_hmac_sha256"] = hmac.new(hmac_key, canonical, hashlib.sha256).hexdigest()
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(bundle, f, indent=2, sort_keys=True)
-    return manifest_sha256
+    return bundle.get("manifest_hmac_sha256") or manifest_sha256
 
 
-def verify_case_bundle(bundle_path: str) -> bool:
+def verify_case_bundle(bundle_path: str, hmac_key: Optional[bytes] = None) -> bool:
     """Verify that an exported DFIR case bundle has not been tampered with."""
     try:
         with open(bundle_path, "r", encoding="utf-8") as f:
@@ -208,8 +215,17 @@ def verify_case_bundle(bundle_path: str) -> bool:
     case_body = bundle.get("case")
     if not expected or not isinstance(case_body, dict):
         return False
-    actual = hashlib.sha256(json.dumps(case_body, sort_keys=True).encode("utf-8")).hexdigest()
-    return actual == expected
+    canonical = json.dumps(case_body, sort_keys=True).encode("utf-8")
+    actual = hashlib.sha256(canonical).hexdigest()
+    if not hmac.compare_digest(actual, str(expected)):
+        return False
+    if hmac_key is not None:
+        expected_hmac = bundle.get("manifest_hmac_sha256")
+        if not isinstance(expected_hmac, str) or not expected_hmac:
+            return False
+        actual_hmac = hmac.new(hmac_key, canonical, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(actual_hmac, expected_hmac)
+    return True
 
 
 def render_incident_report_markdown(case: IncidentCase) -> str:
